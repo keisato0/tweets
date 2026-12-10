@@ -4,6 +4,11 @@
 set -e
 cd "$(dirname "$0")"
 
+# スマホから投稿した分が GitHub 側にあると、そのまま生成・コミットしたときに
+# state.json の日時が GitHub Actions の割り当てと食い違い、取り込みで競合する。
+# 先に最新を取り込んでから生成する
+git pull --no-rebase
+
 python3 generate.py
 
 git add -A

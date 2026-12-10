@@ -27,6 +27,20 @@ if git rev-parse -q --verify MERGE_HEAD >/dev/null || [ -n "$(git diff --name-on
   finish "中断しました。" 1
 fi
 
+# 未コミットの変更が生成物(サイトのHTML・search.json・state.json)だけなら、
+# コミットせずに捨てる。これらは generate.py を実行すればいつでも作り直せる。
+# 特に state.json の投稿日時は GitHub Actions も割り当てるため、手元で生成した
+# ものをコミットすると、取り込むときに競合する。
+# tweets.txt など、生成物以外に変更があるときは従来どおりコミットする
+GENERATED='^(index\.html|search\.json|state\.json|search\.html|archive/.*)$'
+changed=$( (git diff --name-only; git diff --cached --name-only) | sort -u)
+if [ -n "$changed" ] && ! echo "$changed" | grep -Ev "$GENERATED" | grep -q .; then
+  echo "手元で生成されただけのファイルの変更を取り消します(GitHub側の内容を使います):"
+  echo "$changed" | sed 's/^/  - /'
+  git checkout HEAD -- $changed
+  echo ""
+fi
+
 if ! git diff --quiet || ! git diff --cached --quiet; then
   echo "ローカルに未コミットの変更があります。先にコミットしてから取得します。"
   git add -A

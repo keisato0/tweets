@@ -17,6 +17,7 @@
 import base64
 import http.server
 import json
+import os
 import re
 import socketserver
 import subprocess
@@ -30,6 +31,8 @@ ROOT = Path(__file__).resolve().parent
 IDLE_TIMEOUT_SEC = 15 * 60
 # 一覧を開くときの git pull を待つ上限(秒)。超えたらローカルの内容で一覧を出す
 PULL_TIMEOUT_SEC = 10
+# push がリモートの先行コミットで弾かれたときに、取り込み直してやり直す回数
+PUSH_RETRIES = 2
 
 # サイト本体のCSSと画像をこのサーバーからも配れるようにする
 # (一覧を公開サイトと同じ見た目で表示するため)
@@ -757,18 +760,26 @@ def run_generate():
     )
 
 
+def load_synced_state(tweets):
+    """state.json を読み、日時や番号がまだ割り当てられていないつぶやきの分を
+    メモリ上でだけ補って返す(ファイルには書き込まない)。
+
+    スマホPWAから投稿した直後は、tweets.txt だけが先にGitHubに届き、日時と
+    番号は GitHub Actions が少し遅れて割り当てる。ここで generate.py を実行して
+    ファイルに書き込むと、Mac側でも別の日時が割り当てられ、あとで取り込むときに
+    state.json が競合する。そのため、表示や検証のためには補った値をメモリ上で
+    使うだけにとどめ、ファイルへの書き込みはコミットする操作のときだけ行う。"""
+    state = generate.load_state()
+    generate.sync_timestamps(tweets, state)
+    generate.sync_ids(tweets, state)
+    return state
+
+
 def load_tweets_with_meta():
     """(本文, 投稿日時, 通し番号) の組を古い順に返す。日時や番号がまだ
-    割り当てられていないつぶやきがある場合は、先に generate.py を実行させる。"""
+    割り当てられていないつぶやきは、仮の値(いまの時刻と次の番号)で返す。"""
     tweets = generate.load_tweets()
-    state = generate.load_state()
-    if (
-        len(state.get("timestamps", [])) < len(tweets)
-        or len(state.get("ids", [])) < len(tweets)
-    ):
-        run_generate()
-        tweets = generate.load_tweets()
-        state = generate.load_state()
+    state = load_synced_state(tweets)
     return list(zip(tweets, state["timestamps"], state["ids"]))
 
 
@@ -831,7 +842,7 @@ def list_payload():
 
 def quote_marker(quote_id):
     """引用元の番号を確かめて、本文の末尾に足す行を返す。"""
-    ids = generate.load_state().get("ids", [])
+    ids = load_synced_state(generate.load_tweets()).get("ids", [])
     if quote_id not in ids:
         raise ValueError("引用するつぶやきが見つかりません。画面を再読み込みしてください。")
     # 空行をはさむと別のつぶやきとして分かれてしまうので、改行は1つにする
@@ -859,9 +870,10 @@ def locate_tweet(tweets, index, text):
 
 def edit_tweet(index, original_text, body, keep_images, new_image_lines, quote_id):
     """つぶやきの中身を書き換える。件数は変わらないので、state.json の
-    timestamps と ids には手を触れない(投稿日時も通し番号もそのまま)。"""
+    timestamps と ids には手を触れない(投稿日時も通し番号もそのまま)。
+    まだ日時や番号のないつぶやきの分は、このあとの generate.py が割り当てる。"""
     tweets = generate.load_tweets()
-    state = generate.load_state()
+    state = load_synced_state(tweets)
     if (len(state.get("timestamps", [])) != len(tweets)
             or len(state.get("ids", [])) != len(tweets)):
         raise ValueError(
@@ -909,9 +921,10 @@ def delete_tweet(index, text):
     state.json の日時と通し番号はつぶやきの順番と1対1で対応している。本文だけを
     消すと generate.py が末尾の日時と番号を切り捨てるため、それ以降の日付と番号が
     すべてずれる(番号がずれると引用カードが別のつぶやきを指してしまう)。
-    必ず3つすべてから同じ位置を取り除くこと。"""
+    必ず3つすべてから同じ位置を取り除くこと。
+    まだ日時や番号のないつぶやきがあれば、先にその分を割り当ててから取り除く。"""
     tweets = generate.load_tweets()
-    state = generate.load_state()
+    state = load_synced_state(tweets)
     timestamps = state.get("timestamps", [])
     ids = state.get("ids", [])
     if len(timestamps) != len(tweets) or len(ids) != len(tweets):
@@ -1003,6 +1016,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def _git(self, *args, timeout=None):
+        # push が弾かれたかどうかをメッセージで見分けるため、英語で出させる
         subprocess.run(
             ["git", *args],
             cwd=ROOT,
@@ -1010,7 +1024,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             capture_output=True,
             text=True,
             timeout=timeout,
+            env={**os.environ, "LC_ALL": "C"},
         )
+
+    def _git_out(self, *args):
+        return subprocess.run(
+            ["git", *args],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
 
     def _publish(self, message):
         """サイトを生成しなおして、コミットとpushまで行う。"""
@@ -1018,6 +1042,53 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._git("add", "-A")
         self._git("commit", "-m", message)
         self._git("push")
+
+    def _apply(self, data):
+        """届いた操作を tweets.txt (と state.json)に反映し、コミットメッセージを返す。"""
+        if self.path == "/post":
+            text = data.get("text", "").strip()
+            image_lines = save_images(data.get("images") or [])
+            if not text and not image_lines:
+                raise ValueError("投稿内容が空です")
+            # 本文のあとに画像の行を並べる(web版と同じ並び)
+            text = "\n".join([text] + image_lines).strip("\n")
+            quote_id = data.get("quote_id")
+            if quote_id is not None:
+                if not isinstance(quote_id, int):
+                    raise ValueError("引用元の指定が正しくありません")
+                text += quote_marker(quote_id)
+            append_tweet(text)
+            return (
+                "つぶやきを引用して追加(webフォーム)"
+                if quote_id is not None
+                else "つぶやきを追加(webフォーム)"
+            )
+        if self.path == "/edit":
+            index = data.get("index")
+            if not isinstance(index, int):
+                raise ValueError("編集する位置が指定されていません")
+            quote_id = data.get("quote_id")
+            if quote_id is not None and not isinstance(quote_id, int):
+                raise ValueError("引用元の指定が正しくありません")
+            keep_images = data.get("keep_images") or []
+            if not isinstance(keep_images, list):
+                raise ValueError("残す画像の指定が正しくありません")
+            new_image_lines = save_images(data.get("new_images") or [])
+            edit_tweet(
+                index,
+                data.get("original_text", ""),
+                data.get("body", ""),
+                keep_images,
+                new_image_lines,
+                quote_id,
+            )
+            return "つぶやきを編集(webフォーム)"
+        text = data.get("text", "")
+        index = data.get("index")
+        if not isinstance(index, int):
+            raise ValueError("削除する位置が指定されていません")
+        delete_tweet(index, text)
+        return "つぶやきを削除(webフォーム)"
 
     def do_POST(self):
         if self.path not in ("/post", "/edit", "/delete"):
@@ -1031,55 +1102,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             data = json.loads(raw.decode("utf-8"))
 
-            # スマホ編集などでリモートが進んでいる場合に備え、
-            # 手を加える前に最新の状態を取り込んでおく
-            self._git("pull", "--no-rebase")
+            # 作業前に手元が片づいているか(未コミットの変更がないか)。
+            # 片づいているときだけ、push が弾かれた場合に自分のコミットを
+            # 取り消してやり直せる(ほかの変更を巻き込んで消さないため)
+            clean = self._git_out("status", "--porcelain") == ""
 
-            if self.path == "/post":
-                text = data.get("text", "").strip()
-                image_lines = save_images(data.get("images") or [])
-                if not text and not image_lines:
-                    raise ValueError("投稿内容が空です")
-                # 本文のあとに画像の行を並べる(web版と同じ並び)
-                text = "\n".join([text] + image_lines).strip("\n")
-                quote_id = data.get("quote_id")
-                if quote_id is not None:
-                    if not isinstance(quote_id, int):
-                        raise ValueError("引用元の指定が正しくありません")
-                    text += quote_marker(quote_id)
-                append_tweet(text)
-                self._publish(
-                    "つぶやきを引用して追加(webフォーム)"
-                    if quote_id is not None
-                    else "つぶやきを追加(webフォーム)"
-                )
-            elif self.path == "/edit":
-                index = data.get("index")
-                if not isinstance(index, int):
-                    raise ValueError("編集する位置が指定されていません")
-                quote_id = data.get("quote_id")
-                if quote_id is not None and not isinstance(quote_id, int):
-                    raise ValueError("引用元の指定が正しくありません")
-                keep_images = data.get("keep_images") or []
-                if not isinstance(keep_images, list):
-                    raise ValueError("残す画像の指定が正しくありません")
-                new_image_lines = save_images(data.get("new_images") or [])
-                edit_tweet(
-                    index,
-                    data.get("original_text", ""),
-                    data.get("body", ""),
-                    keep_images,
-                    new_image_lines,
-                    quote_id,
-                )
-                self._publish("つぶやきを編集(webフォーム)")
-            else:
-                text = data.get("text", "")
-                index = data.get("index")
-                if not isinstance(index, int):
-                    raise ValueError("削除する位置が指定されていません")
-                delete_tweet(index, text)
-                self._publish("つぶやきを削除(webフォーム)")
+            for attempt in range(PUSH_RETRIES + 1):
+                # スマホ編集などでリモートが進んでいる場合に備え、
+                # 手を加える前に最新の状態を取り込んでおく
+                self._git("pull", "--no-rebase")
+                base = self._git_out("rev-parse", "HEAD")
+                message = self._apply(data)
+                try:
+                    self._publish(message)
+                    break
+                except subprocess.CalledProcessError as e:
+                    # pull してから push するまでの間に、GitHub Actions の
+                    # 自動ビルドなどがリモートに先にコミットしていると push が
+                    # 弾かれる。このまま残すと手元とリモートで state.json の
+                    # 日時が食い違い、次の取り込みで競合する。そこで自分の
+                    # コミットを取り消し、最新を取り込んでから同じ操作をやり直す
+                    rejected = (
+                        e.cmd[:2] == ["git", "push"]
+                        and "rejected" in (e.stderr or "")
+                    )
+                    if not (clean and rejected) or attempt == PUSH_RETRIES:
+                        raise
+                    self._git("reset", "--hard", base)
 
             self._send_json({"ok": True})
             reset_idle_timer(self.server)
